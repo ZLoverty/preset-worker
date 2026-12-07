@@ -36,7 +36,7 @@ class CoverageSyncTests(unittest.TestCase):
         self.config = CoverageTableConfig("pi", "printer", "coverage")
         self.field_names = {"coverage_key", "pi_code", "printer", "importance", "active"}
 
-    def test_builds_full_cartesian_product_including_zero_importance(self):
+    def test_builds_enabled_cartesian_product_including_zero_importance(self):
         plans, existing, errors, enabled_pis, enabled_printers, _ = build_plan(
             [pi("pi-1", "PI-A", 0), pi("pi-2", "PI-B", 1, "EOL Complete")],
             [printer("printer-1", "Printer-A", 0), printer("printer-2", "Printer-B", 1)],
@@ -45,12 +45,27 @@ class CoverageSyncTests(unittest.TestCase):
             field_names=self.field_names,
         )
         self.assertFalse(errors)
-        self.assertEqual(len(plans), 4)
-        self.assertEqual({plan.key for plan in plans}, {"PI-A@Printer-A", "PI-A@Printer-B", "PI-B@Printer-A", "PI-B@Printer-B"})
-        self.assertEqual({plan.importance for plan in plans}, {0, 1, 2})
+        self.assertEqual(len(plans), 2)
+        self.assertEqual({plan.key for plan in plans}, {"PI-A@Printer-A", "PI-A@Printer-B"})
+        self.assertEqual({plan.importance for plan in plans}, {0, 1})
         self.assertEqual(sum(plan.active for plan in plans), 2)
         self.assertEqual((enabled_pis, enabled_printers), (1, 2))
         self.assertEqual(existing, {})
+
+    def test_disabled_sources_are_filtered_before_validation(self):
+        plans, _, errors, enabled_pis, enabled_printers, _ = build_plan(
+            [
+                pi("pi-1", "PI-A", 0),
+                {"record_id": "", "fields": {"PI Code": "PI-A", "Importance": 99, "enabled": "no"}},
+            ],
+            [printer("printer-1", "Printer-A", 0)],
+            [],
+            self.config,
+            field_names=self.field_names,
+        )
+        self.assertFalse(errors)
+        self.assertEqual([plan.key for plan in plans], ["PI-A@Printer-A"])
+        self.assertEqual((enabled_pis, enabled_printers), (1, 1))
 
     def test_accepts_source_importance_range_zero_to_five(self):
         plans, _, errors, _, _, _ = build_plan(
@@ -96,7 +111,7 @@ class CoverageSyncTests(unittest.TestCase):
         self.assertTrue(any("duplicate PI Code identity" in error for error in errors))
         self.assertTrue(any("duplicate CoverageTarget key" in error for error in errors))
 
-    def test_summary_counts_reactivation_and_deactivation(self):
+    def test_summary_does_not_count_formula_active_as_update(self):
         plans, existing, errors, enabled_pis, enabled_printers, _ = build_plan(
             [pi("pi-1", "PI-A", 1)],
             [printer("printer-1", "Printer-A", 0), printer("printer-2", "Printer-B", 1)],
@@ -106,9 +121,60 @@ class CoverageSyncTests(unittest.TestCase):
         )
         summary = summarize(plans, existing, self.config, errors, enabled_pis, enabled_printers)
         self.assertEqual(summary["records_to_create"], 1)
-        self.assertEqual(summary["records_to_update"], 1)
-        self.assertEqual(summary["records_to_deactivate"], 1)
+        self.assertEqual(summary["records_to_update"], 0)
+        self.assertEqual(summary["records_to_deactivate"], 0)
         self.assertEqual(summary["expected_active_combination_count"], 2)
+
+    def test_reports_extra_coverage_records_for_deletion(self):
+        class FakeClient:
+            def list_records(self, table_id):
+                return {
+                    "pi": [pi("pi-1", "PI-A", 1)],
+                    "printer": [printer("printer-1", "Printer-A", 0)],
+                    "coverage": [
+                        target("target-1", "PI-A@Printer-A"),
+                        target("target-2", "Old@Printer"),
+                        {"record_id": "target-3", "fields": {}},
+                    ],
+                }[table_id]
+
+            def list_fields(self, _table_id):
+                return [
+                    {"field_name": "pi_code"},
+                    {"field_name": "printer"},
+                ]
+
+        result = synchronize(FakeClient(), self.config, dry_run=True)
+        self.assertEqual(result["records_to_delete"], 2)
+
+    def test_apply_deletes_extra_coverage_records(self):
+        class FakeClient:
+            def __init__(self):
+                self.deleted = []
+
+            def list_records(self, table_id):
+                return {
+                    "pi": [pi("pi-1", "PI-A", 1)],
+                    "printer": [printer("printer-1", "Printer-A", 0)],
+                    "coverage": [
+                        target("target-1", "PI-A@Printer-A"),
+                        target("target-2", "Old@Printer"),
+                    ],
+                }[table_id]
+
+            def list_fields(self, _table_id):
+                return [
+                    {"field_name": "pi_code"},
+                    {"field_name": "printer"},
+                ]
+
+            def batch_delete_records(self, _table_id, record_ids):
+                self.deleted.extend(record_ids)
+
+        client = FakeClient()
+        result = synchronize(client, self.config, dry_run=False)
+        self.assertTrue(result["applied"])
+        self.assertEqual(client.deleted, ["target-2"])
 
     def test_apply_only_writes_managed_fields(self):
         class FakeClient:
@@ -146,9 +212,7 @@ class CoverageSyncTests(unittest.TestCase):
         result = synchronize(client, config, dry_run=False)
         self.assertTrue(result["applied"])
         self.assertEqual(client.created, [])
-        self.assertEqual(len(client.updated), 1)
-        self.assertEqual(client.updated[0]["fields"], {"active": True})
-        self.assertNotIn("owner", client.updated[0]["fields"])
+        self.assertEqual(client.updated, [])
 
     def test_source_read_failure_never_deactivates(self):
         class BrokenClient:
@@ -161,9 +225,9 @@ class CoverageSyncTests(unittest.TestCase):
         self.assertEqual(result["records_to_deactivate"], 0)
         self.assertTrue(any("no writes or deactivation allowed" in error for error in result["validation_errors"]))
 
-    def test_missing_schema_is_reported_before_apply(self):
-        _, _, errors, _, _, _ = build_plan([], [], [], self.config, field_names={"coverage_key", "pi_code", "printer", "importance"})
-        self.assertTrue(any("active" in error for error in errors))
+    def test_missing_link_schema_is_reported_before_apply(self):
+        _, _, errors, _, _, _ = build_plan([], [], [], self.config, field_names={"coverage_key", "pi_code", "importance"})
+        self.assertTrue(any("printer" in error for error in errors))
 
 
 if __name__ == "__main__":

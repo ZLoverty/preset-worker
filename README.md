@@ -16,8 +16,10 @@ coverage-sync --apply
 The synchronization reads `FEISHU_PI_CODE_TABLE_ID`,
 `FEISHU_PRINTER_TABLE_ID`, and `FEISHU_COVERAGE_TARGET_TABLE_ID`. It stops
 without writes when source data or the CoverageTarget schema fails validation.
-Writes are limited to the `pi_code`, `printer`, and `active` fields; formula,
+Writes are limited to the `pi_code` and `printer` fields; formula-based `active`,
 lookup, key, importance, owner, target-date, and notes fields are left alone.
+CoverageTarget records outside the current enabled PI Code x Printer matrix are
+deleted when using `--apply`; `--dry-run` reports them as `records_to_delete`.
 
 Run a single Submission operation:
 

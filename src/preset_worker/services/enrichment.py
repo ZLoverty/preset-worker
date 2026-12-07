@@ -393,6 +393,13 @@ class FeishuClient:
             updated.extend(data.get("records", []))
         return updated
 
+    def batch_delete_records(self, table_id: str, record_ids: list[str]) -> None:
+        """Delete records in bounded batches using the existing retry policy."""
+        for start in range(0, len(record_ids), 500):
+            chunk = record_ids[start:start + 500]
+            url = f"{BITABLE_API}/apps/{self.app_token}/tables/{table_id}/records/batch_delete"
+            self._request_json(url, method="POST", payload={"records": chunk})
+
     def download_attachment(self, attachment: dict[str, Any]) -> bytes:
         url = _attachment_url(attachment)
         if not url:

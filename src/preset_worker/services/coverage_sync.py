@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 MIN_IMPORTANCE = 0
@@ -130,9 +130,14 @@ def _source_records(
     seen: dict[str, str] = {}
     for index, record in enumerate(records):
         fields = record.get("fields") or {}
+        prefix = f"{label}[{index}]"
+        # Filter by enabled before validating the other source fields. Disabled
+        # source rows are intentionally outside the synchronization input.
+        enabled = True if not enabled_field else _enabled(fields.get(enabled_field), f"{prefix}", errors)
+        if enabled is None or not enabled:
+            continue
         identity = _text(fields.get(identity_field))
         record_id = _record_id(record)
-        prefix = f"{label}[{index}]"
         if not identity:
             errors.append(f"{prefix}: missing identity field {identity_field!r}")
             continue
@@ -145,9 +150,7 @@ def _source_records(
             continue
         seen[identity_key] = record_id
         importance = _importance(fields.get(importance_field), f"{prefix} {identity!r}", errors)
-        enabled = True if not enabled_field else _enabled(fields.get(enabled_field), f"{prefix} {identity!r}", errors)
-        if enabled is not None:
-            result.append(SourceRecord(identity, record_id, importance, enabled))
+        result.append(SourceRecord(identity, record_id, importance, enabled))
     return result
 
 
@@ -156,7 +159,6 @@ def _coverage_fields(plan: CoveragePlan, config: CoverageFieldConfig, *, include
         # Bitable link fields accept the associated record IDs directly.
         config.coverage_pi: [plan.pi.record_id],
         config.coverage_printer: [plan.printer.record_id],
-        config.coverage_active: plan.active,
     }
     return values
 
@@ -197,7 +199,7 @@ def build_plan(
     errors: list[str] = []
     fields = config.fields
     if field_names is not None:
-        required = {fields.coverage_pi, fields.coverage_printer, fields.coverage_active}
+        required = {fields.coverage_pi, fields.coverage_printer}
         missing = sorted(required - field_names)
         if missing:
             errors.append(f"CoverageTarget missing required fields: {', '.join(missing)}")
@@ -261,9 +263,7 @@ def summarize(plans: list[CoveragePlan], existing: dict[str, dict[str, Any]], co
     to_create = to_update = to_deactivate = unchanged = 0
     importance_distribution = {str(value): 0 for value in range(MAX_COVERAGE_IMPORTANCE + 1)}
     importance_distribution["null"] = 0
-    plan_keys = set()
     for plan in plans:
-        plan_keys.add(plan.key.casefold())
         importance_distribution["null" if plan.importance is None else str(plan.importance)] += 1
         current_record = existing.get(plan.key.casefold())
         if current_record is None:
@@ -275,14 +275,13 @@ def summarize(plans: list[CoveragePlan], existing: dict[str, dict[str, Any]], co
             to_update += 1
         else:
             unchanged += 1
-    to_deactivate = sum(_is_active((record.get("fields") or {}).get(fields.coverage_active)) for key, record in existing.items() if key not in plan_keys)
     return {
         "enabled_pi_codes": enabled_pi_codes,
         "enabled_printers": enabled_printers,
         "expected_active_combination_count": sum(plan.active for plan in plans),
         "records_to_create": to_create,
         "records_to_update": to_update,
-        "records_to_deactivate": to_deactivate,
+        "records_to_deactivate": 0,
         "unchanged_records": unchanged,
         "orphan_coverage_records": orphan_count,
         "importance_distribution": importance_distribution,
@@ -293,7 +292,6 @@ def summarize(plans: list[CoveragePlan], existing: dict[str, dict[str, Any]], co
 def _pending_writes(plans: list[CoveragePlan], existing: dict[str, dict[str, Any]], config: CoverageTableConfig) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     fields = config.fields
     create_records = [_coverage_fields(plan, fields, include_importance=config.importance_managed) for plan in plans if plan.key.casefold() not in existing]
-    active_keys = {plan.key.casefold() for plan in plans}
     update_records: list[dict[str, Any]] = []
     for plan in plans:
         record = existing.get(plan.key.casefold())
@@ -304,19 +302,52 @@ def _pending_writes(plans: list[CoveragePlan], existing: dict[str, dict[str, Any
         changed = {name: value for name, value in desired.items() if not _managed_equal(name, current.get(name), value, fields)}
         if changed:
             update_records.append({"record_id": _record_id(record), "fields": changed})
-    for key, record in existing.items():
-        if key not in active_keys and _is_active((record.get("fields") or {}).get(fields.coverage_active)):
-            update_records.append({"record_id": _record_id(record), "fields": {fields.coverage_active: False}})
     return create_records, update_records
 
 
-def synchronize(client: Any, config: CoverageTableConfig, *, dry_run: bool) -> dict[str, Any]:
+def _records_to_delete(
+    coverage_records: list[dict[str, Any]],
+    plans: list[CoveragePlan],
+    existing: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return CoverageTarget records outside the current source matrix."""
+    desired_keys = {plan.key.casefold() for plan in plans}
+    existing_ids = {_record_id(record) for record in existing.values() if _record_id(record)}
+    delete_ids = {
+        _record_id(record)
+        for key, record in existing.items()
+        if key not in desired_keys and _record_id(record)
+    }
+    # build_plan intentionally excludes empty/malformed-key scaffolding rows;
+    # those rows are also outside the desired matrix and should be removed.
+    delete_ids.update(
+        _record_id(record)
+        for record in coverage_records
+        if _record_id(record) and _record_id(record) not in existing_ids
+    )
+    return sorted(delete_ids)
+
+
+def synchronize(
+    client: Any,
+    config: CoverageTableConfig,
+    *,
+    dry_run: bool,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    def report(message: str) -> None:
+        if progress is not None:
+            progress(message)
+
     try:
         pi_records = client.list_records(config.pi_table_id)
         printer_records = client.list_records(config.printer_table_id)
         coverage_records = client.list_records(config.coverage_table_id)
         field_items = client.list_fields(config.coverage_table_id)
         field_names = {str(item.get("field_name")) for item in field_items}
+        report(
+            f"已读取源表：PI Code={len(pi_records)}，Printer={len(printer_records)}，CoverageTarget={len(coverage_records)}"
+        )
     except Exception as exc:
         return {
             "enabled_pi_codes": 0,
@@ -325,6 +356,7 @@ def synchronize(client: Any, config: CoverageTableConfig, *, dry_run: bool) -> d
             "records_to_create": 0,
             "records_to_update": 0,
             "records_to_deactivate": 0,
+            "records_to_delete": 0,
             "unchanged_records": 0,
             "importance_distribution": {
                 **{str(value): 0 for value in range(MAX_COVERAGE_IMPORTANCE + 1)},
@@ -332,27 +364,29 @@ def synchronize(client: Any, config: CoverageTableConfig, *, dry_run: bool) -> d
             },
             "validation_errors": [f"source read failed; no writes or deactivation allowed: {exc}"],
         }
-    field_by_name = {str(item.get("field_name")): item for item in field_items}
-    expected_ui_types = {config.fields.coverage_active: "Checkbox"}
     schema_errors = []
-    for field_name, expected_ui_type in expected_ui_types.items():
-        actual = field_by_name.get(field_name)
-        if actual and actual.get("ui_type") != expected_ui_type:
-            schema_errors.append(
-                f"CoverageTarget field {field_name!r} must be {expected_ui_type}, got {actual.get('ui_type')!r}"
-            )
     plans, existing, errors, enabled_pi_codes, enabled_printers, orphan_count = build_plan(pi_records, printer_records, coverage_records, config, field_names=field_names)
     errors.extend(schema_errors)
     summary = summarize(plans, existing, config, errors, enabled_pi_codes, enabled_printers, orphan_count)
+    delete_record_ids = _records_to_delete(coverage_records, plans, existing)
+    summary["records_to_delete"] = len(delete_record_ids)
+    report(
+        "同步计划：创建={records_to_create}，更新={records_to_update}，删除={records_to_delete}".format(**summary)
+    )
     if dry_run or errors:
         return summary
 
     create_records, update_records = _pending_writes(plans, existing, config)
     try:
         if create_records:
+            report(f"正在创建 {len(create_records)} 条 CoverageTarget...")
             client.batch_create_records(config.coverage_table_id, create_records)
         if update_records:
+            report(f"正在更新 {len(update_records)} 条 CoverageTarget...")
             client.batch_update_records(config.coverage_table_id, update_records)
+        if delete_record_ids:
+            report(f"正在删除 {len(delete_record_ids)} 条多余 CoverageTarget...")
+            client.batch_delete_records(config.coverage_table_id, delete_record_ids)
     except Exception as exc:
         # A batch endpoint may have committed part of a request before the
         # client observed an error. Re-read CoverageTarget and retry only the
@@ -370,10 +404,15 @@ def synchronize(client: Any, config: CoverageTableConfig, *, dry_run: bool) -> d
                 client.batch_create_records(config.coverage_table_id, retry_create)
             if retry_update:
                 client.batch_update_records(config.coverage_table_id, retry_update)
+            retry_delete = _records_to_delete(refreshed, refreshed_plans, refreshed_existing)
+            if retry_delete:
+                report(f"正在重试删除 {len(retry_delete)} 条多余 CoverageTarget...")
+                client.batch_delete_records(config.coverage_table_id, retry_delete)
             summary["recovered_after_partial_failure"] = True
             summary["applied"] = True
         except Exception as recovery_exc:
             summary["validation_errors"].append(f"write partially failed; recovery also failed: {exc}; {recovery_exc}")
         return summary
     summary["applied"] = True
+    report("CoverageTarget 同步完成")
     return summary
