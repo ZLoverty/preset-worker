@@ -21,7 +21,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         env = load_env(args.env)
         config = CoverageTableConfig.from_env(env)
-        result = synchronize(FeishuClient(env), config, dry_run=args.dry_run)
+        progress = None
+        if args.apply:
+            def progress(message: str) -> None:
+                print(f"[coverage-sync] {message}", file=sys.stderr, flush=True)
+
+            progress("开始执行 --apply")
+        result = synchronize(FeishuClient(env), config, dry_run=args.dry_run, progress=progress)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if result.get("validation_errors") else 0
     except Exception as exc:
