@@ -45,6 +45,54 @@ def _json_cell(existing: Any, value: str) -> Any:
     return [value]
 
 
+def _numbers(value: Any) -> list[float]:
+    values = value if isinstance(value, list) else [value]
+    result: list[float] = []
+    for item in values:
+        text = _lookup_text(item)
+        if text is None:
+            continue
+        try:
+            result.append(float(text))
+        except ValueError:
+            continue
+    return result
+
+
+def nozzle_temperature_warnings(content: bytes, slicer: str, fields: dict[str, Any]) -> list[str]:
+    """Return non-blocking warnings for temperatures outside table limits."""
+    minimum_text = _lookup_text(fields.get("\u6700\u5c0f\u6253\u5370\u6e29\u5ea6"))
+    maximum_text = _lookup_text(fields.get("\u6700\u5927\u6253\u5370\u6e29\u5ea6"))
+    if minimum_text is None or maximum_text is None:
+        return []
+    try:
+        minimum = float(minimum_text)
+        maximum = float(maximum_text)
+    except ValueError:
+        return []
+    try:
+        if canonical_slicer_id(slicer) == "PrusaSlicer":
+            text = content.decode("utf-8-sig")
+            source_value = next(
+                (line.split("=", 1)[1].strip() for line in text.splitlines()
+                 if "=" in line and line.split("=", 1)[0].strip() == "temperature"),
+                None,
+            )
+            temperatures = _numbers(source_value)
+        else:
+            document = json.loads(content.decode("utf-8-sig"))
+            temperatures = _numbers(document.get("nozzle_temperature")) if isinstance(document, dict) else []
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    out_of_range = [value for value in temperatures if value < minimum or value > maximum]
+    if not out_of_range:
+        return []
+    values = ", ".join(str(int(value)) if value.is_integer() else str(value) for value in out_of_range)
+    return [
+        f"nozzle_temperature {values} 超出推荐打印温度范围 [{minimum_text}, {maximum_text}]"
+    ]
+
+
 def _inject_json(content: bytes, fields: dict[str, Any]) -> tuple[bytes, list[str]]:
     document = json.loads(content.decode("utf-8-sig"))
     if not isinstance(document, dict):

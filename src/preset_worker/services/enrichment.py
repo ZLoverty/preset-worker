@@ -726,7 +726,13 @@ class SubmissionEnrichment:
         validation = processed.validation_result.as_dict()
         if not processed.validation_result.valid:
             raise ValidationFailure(validation)
-        from ..table_parameter_projection import inject_table_parameters
+        from ..table_parameter_projection import inject_table_parameters, nozzle_temperature_warnings
+
+        validation["warnings"].extend(nozzle_temperature_warnings(
+            processed.canonical_artifact.content,
+            slicer,
+            fields,
+        ))
 
         projected_content, projected_fields = inject_table_parameters(
             processed.canonical_artifact.content,

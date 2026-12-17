@@ -1,6 +1,7 @@
 import json
 
 from preset_worker.table_parameter_projection import inject_table_parameters
+from preset_worker.table_parameter_projection import nozzle_temperature_warnings
 
 
 def test_projects_lookup_values_into_json_arrays():
@@ -41,6 +42,23 @@ def test_uses_first_comma_separated_value_and_skips_missing_values():
     assert value["nozzle_temperature_range_high"] == ["230"]
     assert "nozzle_temperature_range_low" not in value
     assert set(changed) == {"\u5bc6\u5ea6", "\u6700\u5927\u6253\u5370\u6e29\u5ea6"}
+
+
+def test_warns_when_uploaded_nozzle_temperature_is_outside_range():
+    warnings = nozzle_temperature_warnings(
+        b'{"nozzle_temperature":["210", "250"]}',
+        "BambuStudio",
+        {"\u6700\u5c0f\u6253\u5370\u6e29\u5ea6": [{"text": "210"}], "\u6700\u5927\u6253\u5370\u6e29\u5ea6": [{"text": "230"}]},
+    )
+    assert warnings == ["nozzle_temperature 250 超出推荐打印温度范围 [210, 230]"]
+
+
+def test_missing_recommended_range_does_not_warn():
+    from preset_worker.table_parameter_projection import nozzle_temperature_warnings
+
+    assert nozzle_temperature_warnings(
+        b'{"nozzle_temperature":["250"]}', "BambuStudio", {}
+    ) == []
 
 
 def test_projects_density_only_into_prusa_ini():

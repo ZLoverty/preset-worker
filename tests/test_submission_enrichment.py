@@ -110,6 +110,19 @@ class SubmissionEnrichmentTests(unittest.TestCase):
         self.assertEqual(canonical["nozzle_temperature_range_low"], ["210"])
         self.assertEqual(canonical["nozzle_temperature_range_high"], ["230"])
 
+    def test_formal_enrichment_adds_nozzle_range_warning_without_blocking(self):
+        client = FakeClient({"name": "new", "version": "1", "nozzle_temperature": ["250"]})
+        client.submission["fields"].update({
+            "\u6700\u5c0f\u6253\u5370\u6e29\u5ea6": [{"text": "210"}],
+            "\u6700\u5927\u6253\u5370\u6e29\u5ea6": [{"text": "230"}],
+        })
+
+        result = SubmissionEnrichment(client).enrich_submission("S123")
+
+        self.assertEqual(result.status, "READY_FOR_REVIEW")
+        validation = json.loads(client.updates[-1]["validation"])
+        self.assertEqual(validation["warnings"], ["nozzle_temperature 250 超出推荐打印温度范围 [210, 230]"])
+
     def test_formal_enrichment_preserves_existing_parameter_value(self):
         client = FakeClient({"name": "new", "version": "1", "nozzle_temperature": ["230"]})
         client.submission["fields"]["nozzle_temp"] = 999
