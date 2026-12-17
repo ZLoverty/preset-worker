@@ -93,6 +93,23 @@ class SubmissionEnrichmentTests(unittest.TestCase):
         self.assertEqual(update["MVS"], 12)
         self.assertEqual(update["flow_ratio"], 0.98)
 
+    def test_formal_enrichment_projects_table_values_into_canonical_json(self):
+        client = FakeClient({"name": "new", "version": "1"})
+        client.submission["fields"].update({
+            "\u5bc6\u5ea6": [{"text": "1.34"}],
+            "\u8f6f\u5316\u6e29\u5ea6": [{"text": "59"}],
+            "\u6700\u5c0f\u6253\u5370\u6e29\u5ea6": [{"text": "210"}],
+            "\u6700\u5927\u6253\u5370\u6e29\u5ea6": [{"text": "230"}],
+        })
+
+        SubmissionEnrichment(client).enrich_submission("S123")
+
+        canonical = json.loads(client.files["canonical-1"])
+        self.assertEqual(canonical["filament_density"], ["1.34"])
+        self.assertEqual(canonical["temperature_vitrification"], ["59"])
+        self.assertEqual(canonical["nozzle_temperature_range_low"], ["210"])
+        self.assertEqual(canonical["nozzle_temperature_range_high"], ["230"])
+
     def test_formal_enrichment_preserves_existing_parameter_value(self):
         client = FakeClient({"name": "new", "version": "1", "nozzle_temperature": ["230"]})
         client.submission["fields"]["nozzle_temp"] = 999

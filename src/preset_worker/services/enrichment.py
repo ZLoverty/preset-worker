@@ -726,6 +726,20 @@ class SubmissionEnrichment:
         validation = processed.validation_result.as_dict()
         if not processed.validation_result.valid:
             raise ValidationFailure(validation)
+        from ..table_parameter_projection import inject_table_parameters
+
+        projected_content, projected_fields = inject_table_parameters(
+            processed.canonical_artifact.content,
+            slicer,
+            fields,
+        )
+        canonical_artifact = processed.canonical_artifact
+        if projected_fields:
+            canonical_artifact = Artifact(
+                content=projected_content,
+                filename=processed.canonical_artifact.filename,
+                media_type=processed.canonical_artifact.media_type,
+            )
         if timing:
             with timing.stage("preset_lookup", summary_key="feishu_read_ms"):
                 preset = self._find_preset(preset_key)
@@ -758,11 +772,11 @@ class SubmissionEnrichment:
             base_version_record_id=base_version_record_id,
             base_version_no_text=base_version_no_text,
             source_artifact=artifact,
-            canonical_artifact=processed.canonical_artifact,
+            canonical_artifact=canonical_artifact,
             diff=(
-                _timed_diff(processor, base_artifact, processed.canonical_artifact, context, operation="diff_update")
+                _timed_diff(processor, base_artifact, canonical_artifact, context, operation="diff_update")
                 if operation == "UPDATE"
-                else _timed_diff(processor, None, processed.canonical_artifact, context, operation="diff_create")
+                else _timed_diff(processor, None, canonical_artifact, context, operation="diff_create")
             ),
             validation=validation,
         )
@@ -894,13 +908,18 @@ class SubmissionEnrichment:
         try:
             from ..backfill_submission_parameters import extract_parameters, parse_attachment
 
-            parameter_values, _parameter_evidence = extract_parameters(
-                parse_attachment(candidate.canonical_artifact.content, _lookup_text(fields.get("slicer"))),
-                _lookup_text(fields.get("slicer")),
-            )
-            for field, value in parameter_values.items():
-                if fields.get(field) in (None, "", []):
-                    result_fields[field] = value
+            projection_slicer = _lookup_text(fields.get("slicer"))
+            if canonical_slicer_id(projection_slicer) in {
+                "BambuStudio", "OrcaSlicer", "SnapmakerOrcaSlicer", "CrealityPrint",
+                "ElegooSlicer", "FlashStudio", "PrusaSlicer",
+            }:
+                parameter_values, _parameter_evidence = extract_parameters(
+                    parse_attachment(candidate.canonical_artifact.content, projection_slicer),
+                    projection_slicer,
+                )
+                for field, value in parameter_values.items():
+                    if fields.get(field) in (None, "", []):
+                        result_fields[field] = value
         except Exception as exc:
             # Parameter columns are a convenience projection.  A slicer
             # artifact that cannot supply them must not make enrichment fail.
