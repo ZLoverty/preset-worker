@@ -145,6 +145,7 @@ def main() -> int:
     parser.add_argument("--env", type=Path, default=Path(r"C:\Users\zhengyang\Documents\GitHub\preset-worker\.env"))
     parser.add_argument("--output", type=Path, default=Path("downloads/canonical_json_by_pi_code_latest_redownload"))
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--limit", type=int, default=0, help="仅处理前 N 条 Preset，用于测试")
     args = parser.parse_args()
 
     env = load_env(args.env)
@@ -159,23 +160,15 @@ def main() -> int:
     # stall or return "Data not ready" when field_names is used on relation fields.
     preset_records = records(env["FEISHU_APP_TOKEN"], env["FEISHU_TABLE_ID"], auth_token)
     print(f"Fetched presets: {len(preset_records)}", flush=True)
-    current_version_ids = {
-        version_id
-        for preset in preset_records
-        for version_id in record_ids((preset.get("fields", {}) or {}).get("current_version") or (preset.get("fields", {}) or {}).get("PresetVersion"))
-    }
-    print(f"Current version links: {len(current_version_ids)}", flush=True)
-    version_records = {}
-    for index, version_id in enumerate(sorted(current_version_ids), start=1):
-        version_records[version_id] = get_record(env["FEISHU_APP_TOKEN"], env["FEISHU_VERSION_TABLE_ID"], version_id, auth_token, ["canonical_json", "preset_key", "version_id", "version_no"])
-        if index % 20 == 0:
-            print(f"Fetched current versions: {index}/{len(current_version_ids)}", flush=True)
-
+    if args.limit > 0:
+        preset_records = preset_records[: args.limit]
+        print(f"Limited presets: {len(preset_records)}", flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     manifest: list[dict] = []
     summary = {"preset_records": len(preset_records), "downloaded": 0, "skipped": 0, "missing_current_version": 0, "missing_canonical_json": 0, "missing_pi_code": 0}
-    for preset in preset_records:
+    for index, preset in enumerate(preset_records, start=1):
         fields = preset.get("fields", {})
+        print(f"Processing preset: {index}/{len(preset_records)} {preset.get('record_id', '')}", flush=True)
         pi_code = cell_text(fields.get("pi_code") or fields.get("pi_code_legacy"))
         current_ids = record_ids(fields.get("current_version") or fields.get("PresetVersion"))
         if not pi_code:
@@ -185,7 +178,8 @@ def main() -> int:
             summary["missing_current_version"] += 1
             continue
         version_id = current_ids[0]
-        version = version_records.get(version_id)
+        print(f"Fetching version record: {version_id}", flush=True)
+        version = get_record(env["FEISHU_APP_TOKEN"], env["FEISHU_VERSION_TABLE_ID"], version_id, auth_token, ["canonical_json", "preset_key", "version_id", "version_no"])
         if not version:
             summary["missing_current_version"] += 1
             continue
@@ -207,9 +201,11 @@ def main() -> int:
             summary["skipped"] += 1
             item["status"] = "skipped_existing"
         else:
+            print(f"Downloading: {pi_code}/{filename}", flush=True)
             download(token, auth_token, destination)
             summary["downloaded"] += 1
             item["status"] = "downloaded"
+            print(f"Downloaded: {destination}", flush=True)
         manifest.append(item)
 
     (args.output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

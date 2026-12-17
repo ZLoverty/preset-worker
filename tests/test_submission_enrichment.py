@@ -70,6 +70,37 @@ class FakeClient:
 
 
 class SubmissionEnrichmentTests(unittest.TestCase):
+    def test_formal_enrichment_projects_important_parameters(self):
+        client = FakeClient({
+            "name": "new", "version": "1",
+            "fan_cooling_layer_time": ["40"],
+            "fan_max_speed": ["80"],
+            "slow_down_layer_time": ["8"],
+            "fan_min_speed": ["20"],
+            "nozzle_temperature": ["230"],
+            "textured_plate_temp": ["55"],
+            "chamber_temperatures": ["0"],
+            "filament_max_volumetric_speed": ["12"],
+            "filament_flow_ratio": ["0.98"],
+        })
+
+        SubmissionEnrichment(client).enrich_submission("S123")
+
+        update = client.updates[-1]
+        self.assertEqual(update["fan_cooling"], 40)
+        self.assertEqual(update["bed_temp"], 55)
+        self.assertEqual(update["chamber_temp"], 0)
+        self.assertEqual(update["MVS"], 12)
+        self.assertEqual(update["flow_ratio"], 0.98)
+
+    def test_formal_enrichment_preserves_existing_parameter_value(self):
+        client = FakeClient({"name": "new", "version": "1", "nozzle_temperature": ["230"]})
+        client.submission["fields"]["nozzle_temp"] = 999
+
+        SubmissionEnrichment(client).enrich_submission("S123")
+
+        self.assertNotIn("nozzle_temp", client.updates[-1])
+
     def test_get_submission_accepts_record_id_and_wrapped_submission_id(self):
         client = FeishuClient.__new__(FeishuClient)
         client.submission_table_id = "submission"

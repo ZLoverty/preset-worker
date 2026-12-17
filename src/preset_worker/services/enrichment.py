@@ -888,6 +888,23 @@ class SubmissionEnrichment:
                 "status": result.status,
                 CONSISTENCY_REPORT_FIELD: consistency_report,
         }
+        # Important Submission parameters are derived from the canonical
+        # artifact already in memory.  Keep this enrichment write additive:
+        # manually corrected values in the table are never overwritten.
+        try:
+            from ..backfill_submission_parameters import extract_parameters, parse_attachment
+
+            parameter_values, _parameter_evidence = extract_parameters(
+                parse_attachment(candidate.canonical_artifact.content, _lookup_text(fields.get("slicer"))),
+                _lookup_text(fields.get("slicer")),
+            )
+            for field, value in parameter_values.items():
+                if fields.get(field) in (None, "", []):
+                    result_fields[field] = value
+        except Exception as exc:
+            # Parameter columns are a convenience projection.  A slicer
+            # artifact that cannot supply them must not make enrichment fail.
+            logger.warning("important parameter projection skipped submission=%s: %s", submission_id, exc)
         if timing:
             with timing.stage("write_enrichment_result", summary_key="feishu_write_ms"):
                 update_submission_with_consistency_report(self.client, record["record_id"], result_fields)
