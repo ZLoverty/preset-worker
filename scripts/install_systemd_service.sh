@@ -12,6 +12,7 @@ SERVICE_GROUP=""
 ENV_FILE=""
 VENV_DIR=""
 PYTHON_BIN="python3"
+COVERAGE_INTERVAL="10min"
 SKIP_INSTALL=0
 ENABLE_SERVICE=0
 START_SERVICE=0
@@ -30,6 +31,7 @@ Options:
   --env-file FILE     Worker .env file (default: PROJECT_DIR/.env)
   --venv-dir DIR      Python virtual environment (default: PROJECT_DIR/.venv)
   --python PATH       Python executable used to create the venv (default: python3)
+  --coverage-interval TIME  CoverageTarget timer interval (default: 10min)
   --skip-install      Do not run `pip install -e PROJECT_DIR`
   --enable            Enable the service at boot
   --start             Start/restart the service after installation
@@ -85,6 +87,11 @@ while [[ $# -gt 0 ]]; do
         --python)
             [[ $# -ge 2 ]] || die "--python requires a value"
             PYTHON_BIN=$2
+            shift 2
+            ;;
+        --coverage-interval)
+            [[ $# -ge 2 ]] || die "--coverage-interval requires a value"
+            COVERAGE_INTERVAL=$2
             shift 2
             ;;
         --skip-install)
@@ -159,6 +166,7 @@ if [[ "$SKIP_INSTALL" -eq 0 ]]; then
 fi
 
 [[ -x "$VENV_DIR/bin/preset-worker" ]] || die "preset-worker executable not found in $VENV_DIR/bin"
+[[ -x "$VENV_DIR/bin/coverage-sync" ]] || die "coverage-sync executable not found in $VENV_DIR/bin"
 
 runuser -u "$SERVICE_USER" -- test -x "$PROJECT_DIR" \
     || die "service user '$SERVICE_USER' cannot access project directory '$PROJECT_DIR'; use --user with an account that can traverse its parent directories, or deploy under /opt"
@@ -170,7 +178,11 @@ runuser -u "$SERVICE_USER" -- test -x "$VENV_DIR/bin/preset-worker" \
 install -d -m 0755 /etc/systemd/system
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 UNIT_TMP=$(mktemp "/etc/systemd/system/.${SERVICE_NAME}.service.XXXXXX")
-trap 'rm -f -- "$UNIT_TMP"' EXIT
+COVERAGE_UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}-coverage.service"
+COVERAGE_UNIT_TMP=$(mktemp "/etc/systemd/system/.${SERVICE_NAME}-coverage.service.XXXXXX")
+COVERAGE_TIMER_PATH="/etc/systemd/system/${SERVICE_NAME}-coverage.timer"
+COVERAGE_TIMER_TMP=$(mktemp "/etc/systemd/system/.${SERVICE_NAME}-coverage.timer.XXXXXX")
+trap 'rm -f -- "$UNIT_TMP" "$COVERAGE_UNIT_TMP" "$COVERAGE_TIMER_TMP"' EXIT
 
 cat >"$UNIT_TMP" <<EOF
 [Unit]
@@ -198,23 +210,68 @@ ReadWritePaths=$PROJECT_DIR
 WantedBy=multi-user.target
 EOF
 
+cat >"$COVERAGE_UNIT_TMP" <<EOF
+[Unit]
+Description=preset-worker CoverageTarget synchronization
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+WorkingDirectory=$PROJECT_DIR
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$VENV_DIR/bin/coverage-sync --env $ENV_FILE --apply
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=$PROJECT_DIR
+EOF
+
+cat >"$COVERAGE_TIMER_TMP" <<EOF
+[Unit]
+Description=Run preset-worker CoverageTarget synchronization periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=$COVERAGE_INTERVAL
+Persistent=true
+Unit=${SERVICE_NAME}-coverage.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
 chmod 0644 "$UNIT_TMP"
+chmod 0644 "$COVERAGE_UNIT_TMP" "$COVERAGE_TIMER_TMP"
 mv -- "$UNIT_TMP" "$UNIT_PATH"
+mv -- "$COVERAGE_UNIT_TMP" "$COVERAGE_UNIT_PATH"
+mv -- "$COVERAGE_TIMER_TMP" "$COVERAGE_TIMER_PATH"
 trap - EXIT
 
 systemctl daemon-reload
 if [[ "$ENABLE_SERVICE" -eq 1 ]]; then
     systemctl enable "$SERVICE_NAME.service"
+    systemctl enable "$SERVICE_NAME-coverage.timer"
 fi
 if [[ "$START_SERVICE" -eq 1 ]]; then
     systemctl restart "$SERVICE_NAME.service"
+    systemctl restart "$SERVICE_NAME-coverage.service"
+    systemctl restart "$SERVICE_NAME-coverage.timer"
 fi
 
 echo "installed: $UNIT_PATH"
+echo "installed: $COVERAGE_UNIT_PATH"
+echo "installed: $COVERAGE_TIMER_PATH"
 if [[ "$START_SERVICE" -eq 1 ]]; then
     systemctl --no-pager --full status "$SERVICE_NAME.service" || true
+    systemctl --no-pager --full status "$SERVICE_NAME-coverage.timer" || true
 else
     echo "next steps:"
     echo "  sudo systemctl enable --now $SERVICE_NAME.service"
+    echo "  sudo systemctl enable --now $SERVICE_NAME-coverage.timer"
     echo "  sudo journalctl -u $SERVICE_NAME.service -f"
+    echo "  sudo journalctl -u $SERVICE_NAME-coverage.service -f"
 fi
