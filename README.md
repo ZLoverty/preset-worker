@@ -102,6 +102,12 @@ sudo systemctl enable --now preset-worker.service
 sudo journalctl -u preset-worker.service -f
 ```
 
+The installer also creates `preset-worker-coverage.service` and
+`preset-worker-coverage.timer`. The timer runs `coverage-sync --apply` once
+after boot and then every 10 minutes by default, independently from the
+Submission worker. Customize the interval with `--coverage-interval`, for
+example `--coverage-interval 30min`.
+
 When run through `sudo`, the installer runs the service as the original
 invoking user, so a project under that user's home directory is accessible.
 It creates or reuses `.venv`, installs the package in editable mode, and writes
